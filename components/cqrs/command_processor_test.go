@@ -514,3 +514,304 @@ func TestCommandProcessor_original_msg_set_to_ctx(t *testing.T) {
 	require.NotNil(t, msgFromCtx)
 	assert.Equal(t, msgToSend, msgFromCtx)
 }
+
+type AnotherTestCommand struct {
+	ID string
+}
+
+// capturedHasMessage returns true if the logger captured a message with the given
+// text at the given level.
+func capturedHasMessage(logger *watermill.CaptureLoggerAdapter, level watermill.LogLevel, msg string) bool {
+	for _, capturedMsg := range logger.Captured()[level] {
+		if capturedMsg.Msg == msg {
+			return true
+		}
+	}
+
+	return false
+}
+
+func TestCommandProcessor_unknown_command_orphan(t *testing.T) {
+	logger := watermill.NewCaptureLogger()
+
+	marshaler := cqrs.JSONMarshaler{}
+
+	// The message carries a command name that matches no handler registered on the topic.
+	msgToSend, err := marshaler.Marshal(&AnotherTestCommand{ID: "1"})
+	require.NoError(t, err)
+
+	mockSub := &mockSubscriber{
+		MessagesToSend: []*message.Message{
+			msgToSend,
+		},
+	}
+
+	router, err := message.NewRouter(message.RouterConfig{}, logger)
+	require.NoError(t, err)
+
+	handlerCalled := false
+
+	var hookParams []string
+
+	commandProcessor, err := cqrs.NewCommandProcessorWithConfig(
+		router,
+		cqrs.CommandProcessorConfig{
+			GenerateSubscribeTopic: func(params cqrs.CommandProcessorGenerateSubscribeTopicParams) (string, error) {
+				return "commands", nil
+			},
+			SubscriberConstructor: func(params cqrs.CommandProcessorSubscriberConstructorParams) (message.Subscriber, error) {
+				return mockSub, nil
+			},
+			Marshaler: marshaler,
+			Logger:    logger,
+			OnUnknownCommand: func(topic, msgUUID, metadataName string) {
+				hookParams = []string{topic, msgUUID, metadataName}
+			},
+		},
+	)
+	require.NoError(t, err)
+
+	err = commandProcessor.AddHandlers(cqrs.NewCommandHandler(
+		"handler", func(ctx context.Context, cmd *TestCommand) error {
+			handlerCalled = true
+			return nil
+		}),
+	)
+	require.NoError(t, err)
+
+	go func() {
+		err := router.Run(context.Background())
+		assert.NoError(t, err)
+	}()
+
+	<-router.Running()
+
+	select {
+	case <-msgToSend.Acked():
+		// ok
+	case <-msgToSend.Nacked():
+		t.Fatal("nack received, message should be acked")
+	case <-time.After(1 * time.Second):
+		t.Fatal("timeout waiting for ack")
+	}
+
+	assert.False(t, handlerCalled)
+	assert.Equal(t, []string{"commands", msgToSend.UUID, "cqrs_test.AnotherTestCommand"}, hookParams)
+
+	expectedLogMessage := watermill.CapturedMessage{
+		Level: watermill.InfoLogLevel,
+		Fields: map[string]any{
+			"command_handler_name": "handler",
+			"handler_name":         "handler",
+			"metadata_name":        "cqrs_test.AnotherTestCommand",
+			"message_uuid":         msgToSend.UUID,
+			"topic":                "commands",
+		},
+		Msg: "Received command that does not match any handler registered on this topic, acknowledging",
+	}
+	assert.True(
+		t,
+		logger.Has(expectedLogMessage),
+		"expected log message not found, logs: %#v",
+		logger.Captured(),
+	)
+
+	// The orphan message is no longer logged on the trace level.
+	assert.False(
+		t,
+		capturedHasMessage(logger, watermill.TraceLogLevel, "Received different command type than expected, ignoring"),
+		"unexpected trace log message, logs: %#v",
+		logger.Captured(),
+	)
+}
+
+func TestCommandProcessor_unknown_command_orphan_without_hook(t *testing.T) {
+	logger := watermill.NewCaptureLogger()
+
+	marshaler := cqrs.JSONMarshaler{}
+
+	msgToSend, err := marshaler.Marshal(&AnotherTestCommand{ID: "1"})
+	require.NoError(t, err)
+
+	mockSub := &mockSubscriber{
+		MessagesToSend: []*message.Message{
+			msgToSend,
+		},
+	}
+
+	router, err := message.NewRouter(message.RouterConfig{}, logger)
+	require.NoError(t, err)
+
+	commandProcessor, err := cqrs.NewCommandProcessorWithConfig(
+		router,
+		cqrs.CommandProcessorConfig{
+			GenerateSubscribeTopic: func(params cqrs.CommandProcessorGenerateSubscribeTopicParams) (string, error) {
+				return "commands", nil
+			},
+			SubscriberConstructor: func(params cqrs.CommandProcessorSubscriberConstructorParams) (message.Subscriber, error) {
+				return mockSub, nil
+			},
+			Marshaler: marshaler,
+			Logger:    logger,
+			// OnUnknownCommand is not set: the processor must behave the same,
+			// except that no hook is called.
+		},
+	)
+	require.NoError(t, err)
+
+	err = commandProcessor.AddHandlers(cqrs.NewCommandHandler(
+		"handler", func(ctx context.Context, cmd *TestCommand) error {
+			return nil
+		}),
+	)
+	require.NoError(t, err)
+
+	go func() {
+		err := router.Run(context.Background())
+		assert.NoError(t, err)
+	}()
+
+	<-router.Running()
+
+	select {
+	case <-msgToSend.Acked():
+		// ok
+	case <-msgToSend.Nacked():
+		t.Fatal("nack received, message should be acked")
+	case <-time.After(1 * time.Second):
+		t.Fatal("timeout waiting for ack")
+	}
+
+	expectedLogMessage := watermill.CapturedMessage{
+		Level: watermill.InfoLogLevel,
+		Fields: map[string]any{
+			"command_handler_name": "handler",
+			"handler_name":         "handler",
+			"metadata_name":        "cqrs_test.AnotherTestCommand",
+			"message_uuid":         msgToSend.UUID,
+			"topic":                "commands",
+		},
+		Msg: "Received command that does not match any handler registered on this topic, acknowledging",
+	}
+	assert.True(
+		t,
+		logger.Has(expectedLogMessage),
+		"expected log message not found, logs: %#v",
+		logger.Captured(),
+	)
+}
+
+func TestCommandProcessor_unknown_command_fan_out_filtering(t *testing.T) {
+	logger := watermill.NewCaptureLogger()
+
+	marshaler := cqrs.JSONMarshaler{}
+
+	// Both handlers are registered on the same topic (fan-out configuration).
+	// handler_a handles TestCommand, handler_b handles AnotherTestCommand.
+	// Each handler receives its own copy of the TestCommand message.
+	msgForHandlerA, err := marshaler.Marshal(&TestCommand{ID: "1"})
+	require.NoError(t, err)
+
+	msgForHandlerB, err := marshaler.Marshal(&TestCommand{ID: "1"})
+	require.NoError(t, err)
+
+	subscriberA := &mockSubscriber{
+		MessagesToSend: []*message.Message{
+			msgForHandlerA,
+		},
+	}
+	subscriberB := &mockSubscriber{
+		MessagesToSend: []*message.Message{
+			msgForHandlerB,
+		},
+	}
+
+	router, err := message.NewRouter(message.RouterConfig{}, logger)
+	require.NoError(t, err)
+
+	handlerACalled := 0
+	handlerBCalled := 0
+
+	hookCalled := false
+
+	commandProcessor, err := cqrs.NewCommandProcessorWithConfig(
+		router,
+		cqrs.CommandProcessorConfig{
+			GenerateSubscribeTopic: func(params cqrs.CommandProcessorGenerateSubscribeTopicParams) (string, error) {
+				return "commands", nil
+			},
+			SubscriberConstructor: func(params cqrs.CommandProcessorSubscriberConstructorParams) (message.Subscriber, error) {
+				if params.HandlerName == "handler_b" {
+					return subscriberB, nil
+				}
+				return subscriberA, nil
+			},
+			Marshaler: marshaler,
+			Logger:    logger,
+			OnUnknownCommand: func(topic, msgUUID, metadataName string) {
+				hookCalled = true
+			},
+		},
+	)
+	require.NoError(t, err)
+
+	err = commandProcessor.AddHandlers(
+		cqrs.NewCommandHandler("handler_a", func(ctx context.Context, cmd *TestCommand) error {
+			handlerACalled++
+			return nil
+		}),
+		cqrs.NewCommandHandler("handler_b", func(ctx context.Context, cmd *AnotherTestCommand) error {
+			handlerBCalled++
+			return nil
+		}),
+	)
+	require.NoError(t, err)
+
+	go func() {
+		err := router.Run(context.Background())
+		assert.NoError(t, err)
+	}()
+
+	<-router.Running()
+
+	for _, msg := range []*message.Message{msgForHandlerA, msgForHandlerB} {
+		select {
+		case <-msg.Acked():
+			// ok
+		case <-msg.Nacked():
+			t.Fatal("nack received, message should be acked")
+		case <-time.After(1 * time.Second):
+			t.Fatal("timeout waiting for ack")
+		}
+	}
+
+	assert.Equal(t, 1, handlerACalled)
+	assert.Equal(t, 0, handlerBCalled)
+	assert.False(t, hookCalled)
+
+	// The sibling filtering stays on the trace level - no orphan log, no hook.
+	expectedTraceLogMessage := watermill.CapturedMessage{
+		Level: watermill.TraceLogLevel,
+		Fields: map[string]any{
+			"command_handler_name":  "handler_b",
+			"expected_command_type": "cqrs_test.AnotherTestCommand",
+			"message_uuid":          msgForHandlerB.UUID,
+			"received_command_type": "cqrs_test.TestCommand",
+			"topic":                 "commands",
+		},
+		Msg: "Received different command type than expected, ignoring",
+	}
+	assert.True(
+		t,
+		logger.Has(expectedTraceLogMessage),
+		"expected log message not found, logs: %#v",
+		logger.Captured(),
+	)
+
+	assert.False(
+		t,
+		capturedHasMessage(logger, watermill.InfoLogLevel, "Received command that does not match any handler registered on this topic, acknowledging"),
+		"unexpected orphan log message, logs: %#v",
+		logger.Captured(),
+	)
+}

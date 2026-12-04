@@ -44,6 +44,16 @@ type EventProcessorConfig struct {
 	// AckOnUnknownEvent is used to decide if message should be acked if event has no handler defined.
 	AckOnUnknownEvent bool
 
+	// OnUnknownEvent is called when AckOnUnknownEvent is true and a received event name
+	// matches no event handler registered on the topic the message was received from.
+	// The message is still acknowledged; this hook allows the consumer to track such events
+	// (for example, with a metric). It is not called when the name matches a sibling handler
+	// registered on the same topic (normal fan-out filtering), nor when AckOnUnknownEvent
+	// is false.
+	//
+	// This option is not required.
+	OnUnknownEvent func(topic, msgUUID, metadataName string)
+
 	// Marshaler is used to marshal and unmarshal events.
 	// It is required.
 	Marshaler CommandEventMarshaler
@@ -108,10 +118,21 @@ type EventProcessorOnHandleParams struct {
 }
 
 // EventProcessor determines which EventHandler should handle event received from event bus.
+//
+// Handler registration (AddHandlers / AddHandlersToRouter) is not thread-safe:
+// all handlers must be registered before the router is run (before router.Run),
+// concurrent AddHandlers calls are not supported.
 type EventProcessor struct {
 	router   *message.Router
 	handlers []EventHandler
-	config   EventProcessorConfig
+
+	// topics maps a topic name to the set of event names registered on it.
+	// It is used to distinguish a normal fan-out filtering (the message name matches
+	// a sibling handler on the same topic) from an unknown event (the name matches
+	// no handler registered on that topic).
+	topics map[string]map[string]struct{}
+
+	config EventProcessorConfig
 }
 
 // NewEventProcessorWithConfig creates a new EventProcessor.
@@ -127,6 +148,7 @@ func NewEventProcessorWithConfig(router *message.Router, config EventProcessorCo
 
 	return &EventProcessor{
 		router: router,
+		topics: map[string]map[string]struct{}{},
 		config: config,
 	}, nil
 }
@@ -251,7 +273,7 @@ func (p EventProcessor) addHandlerToRouter(r *message.Router, handler EventHandl
 		"topic":              topicName,
 	})
 
-	handlerFunc, err := p.routerHandlerFunc(handler, logger)
+	handlerFunc, err := p.routerHandlerFunc(handler, topicName, logger)
 	if err != nil {
 		return err
 	}
@@ -272,7 +294,34 @@ func (p EventProcessor) addHandlerToRouter(r *message.Router, handler EventHandl
 		return err
 	}
 
+	p.addEventToTopic(topicName, eventName)
+
 	return nil
+}
+
+// addEventToTopic registers the event name as handled on the given topic.
+// addHandlerToRouter uses a value receiver, but the mutation persists,
+// because the topics map is a reference type initialized in the constructor.
+func (p EventProcessor) addEventToTopic(topicName, eventName string) {
+	eventNames, ok := p.topics[topicName]
+	if !ok {
+		eventNames = map[string]struct{}{}
+		p.topics[topicName] = eventNames
+	}
+
+	eventNames[eventName] = struct{}{}
+}
+
+// hasEventOnTopic returns true if the event name is registered on the given topic.
+func (p EventProcessor) hasEventOnTopic(topicName, eventName string) bool {
+	eventNames, ok := p.topics[topicName]
+	if !ok {
+		return false
+	}
+
+	_, ok = eventNames[eventName]
+
+	return ok
 }
 
 func (p EventProcessor) Handlers() []EventHandler {
@@ -297,7 +346,7 @@ func addHandlerToRouter(logger watermill.LoggerAdapter, r *message.Router, handl
 	return nil
 }
 
-func (p EventProcessor) routerHandlerFunc(handler EventHandler, logger watermill.LoggerAdapter) (message.NoPublishHandlerFunc, error) {
+func (p EventProcessor) routerHandlerFunc(handler EventHandler, topicName string, logger watermill.LoggerAdapter) (message.NoPublishHandlerFunc, error) {
 	initEvent := handler.NewEvent()
 	expectedEventName := p.config.Marshaler.Name(initEvent)
 
@@ -312,14 +361,27 @@ func (p EventProcessor) routerHandlerFunc(handler EventHandler, logger watermill
 		if messageEventName != expectedEventName {
 			if !p.config.AckOnUnknownEvent {
 				return fmt.Errorf("received unexpected event type %s, expected %s", messageEventName, expectedEventName)
+			} else if !p.hasEventOnTopic(topicName, messageEventName) {
+				// The message name matches no handler registered on this topic.
+				// Such an unknown event would otherwise be acked silently
+				// (invisible even at the debug log level), so it is logged
+				// at the info level and reported via the hook.
+				logger.Info("Received event that does not match any handler registered on this topic, acknowledging", watermill.LogFields{
+					"topic":        topicName,
+					"event_name":   messageEventName,
+					"message_uuid": msg.UUID,
+				})
+				if p.config.OnUnknownEvent != nil {
+					p.config.OnUnknownEvent(topicName, msg.UUID, messageEventName)
+				}
 			} else {
 				logger.Trace("Received different event type than expected, ignoring", watermill.LogFields{
 					"message_uuid":        msg.UUID,
 					"expected_event_type": expectedEventName,
 					"received_event_type": messageEventName,
 				})
-				return nil
 			}
+			return nil
 		}
 
 		logger.Debug("Handling event", watermill.LogFields{

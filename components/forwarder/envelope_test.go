@@ -43,3 +43,53 @@ func TestEnvelope(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "value", v)
 }
+
+func TestUnwrapEnvelope(t *testing.T) {
+	expectedUUID := watermill.NewUUID()
+	expectedPayload := message.Payload("msg content")
+	expectedMetadata := message.Metadata{"key": "value"}
+	expectedDestinationTopic := "dest_topic"
+
+	msg := message.NewMessage(expectedUUID, expectedPayload)
+	msg.Metadata = expectedMetadata
+
+	wrappedMsg, err := wrapMessageInEnvelope(expectedDestinationTopic, msg)
+	require.NoError(t, err)
+	require.NotNil(t, wrappedMsg)
+
+	topic, unwrappedMsg, err := UnwrapEnvelope(wrappedMsg.Payload)
+	require.NoError(t, err)
+	require.NotNil(t, unwrappedMsg)
+
+	assert.Equal(t, expectedDestinationTopic, topic)
+	assert.Equal(t, expectedUUID, unwrappedMsg.UUID)
+	assert.Equal(t, expectedPayload, unwrappedMsg.Payload)
+	assert.Equal(t, expectedMetadata, unwrappedMsg.Metadata)
+}
+
+func TestUnwrapEnvelope_invalid(t *testing.T) {
+	testCases := []struct {
+		Name    string
+		Payload []byte
+	}{
+		{
+			Name:    "not_a_json",
+			Payload: []byte("not a json"),
+		},
+		{
+			Name:    "missing_destination_topic",
+			Payload: []byte(`{"uuid":"80e5a419-efe9-4d10-b95f-ed488a85e56b","payload":"bXNnIGNvbnRlbnQ=","metadata":{"key":"value"}}`),
+		},
+	}
+
+	for i := range testCases {
+		tc := testCases[i]
+
+		t.Run(tc.Name, func(t *testing.T) {
+			topic, msg, err := UnwrapEnvelope(tc.Payload)
+			assert.Error(t, err)
+			assert.Empty(t, topic)
+			assert.Nil(t, msg)
+		})
+	}
+}

@@ -57,9 +57,14 @@ func wrapMessageInEnvelope(destinationTopic string, msg *message.Message) (*mess
 	return wrappedMsg, nil
 }
 
-func unwrapMessageFromEnvelope(msg *message.Message) (destinationTopic string, unwrappedMsg *message.Message, err error) {
+// UnwrapEnvelope decodes a forwarder envelope payload (as created by the insert publisher)
+// into the destination topic and the original message. The resulting message preserves
+// the envelope's message uuid, payload and metadata exactly as the forwarder publishes them.
+//
+// It allows re-publishing an outbox message without consuming it through the forwarder's cursor.
+func UnwrapEnvelope(payload []byte) (topic string, msg *message.Message, err error) {
 	envelopedMsg := messageEnvelope{}
-	if err := json.Unmarshal(msg.Payload, &envelopedMsg); err != nil {
+	if err := json.Unmarshal(payload, &envelopedMsg); err != nil {
 		return "", nil, errors.Wrap(err, "cannot unmarshal message wrapped in an envelope")
 	}
 
@@ -69,7 +74,17 @@ func unwrapMessageFromEnvelope(msg *message.Message) (destinationTopic string, u
 
 	watermillMessage := message.NewMessage(envelopedMsg.UUID, envelopedMsg.Payload)
 	watermillMessage.Metadata = envelopedMsg.Metadata
-	watermillMessage.SetContext(msg.Context())
 
 	return envelopedMsg.DestinationTopic, watermillMessage, nil
+}
+
+func unwrapMessageFromEnvelope(msg *message.Message) (destinationTopic string, unwrappedMsg *message.Message, err error) {
+	destinationTopic, unwrappedMsg, err = UnwrapEnvelope(msg.Payload)
+	if err != nil {
+		return "", nil, err
+	}
+
+	unwrappedMsg.SetContext(msg.Context())
+
+	return destinationTopic, unwrappedMsg, nil
 }

@@ -172,17 +172,20 @@ type CapturedMessage struct {
 type CaptureLoggerAdapter struct {
 	captured map[LogLevel][]CapturedMessage
 	fields   LogFields
-	lock     sync.Mutex
+	// lock guards the shared captured map. Loggers created via With share
+	// the map with their parent, so they must share the lock as well.
+	lock *sync.Mutex
 }
 
 func NewCaptureLogger() *CaptureLoggerAdapter {
 	return &CaptureLoggerAdapter{
 		captured: map[LogLevel][]CapturedMessage{},
+		lock:     &sync.Mutex{},
 	}
 }
 
 func (c *CaptureLoggerAdapter) With(fields LogFields) LoggerAdapter {
-	return &CaptureLoggerAdapter{captured: c.captured, fields: c.fields.Add(fields)}
+	return &CaptureLoggerAdapter{captured: c.captured, fields: c.fields.Add(fields), lock: c.lock}
 }
 
 func (c *CaptureLoggerAdapter) capture(msg CapturedMessage) {

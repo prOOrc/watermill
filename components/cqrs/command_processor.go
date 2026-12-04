@@ -54,6 +54,15 @@ type CommandProcessorConfig struct {
 	// When you are using requestreply, you should use requestreply.PubSubBackendConfig.AckCommandErrors.
 	AckCommandHandlingErrors bool
 
+	// OnUnknownCommand is called when a received command name matches no command handler
+	// registered on the topic the message was received from.
+	// The message is still acknowledged; this hook allows the consumer to track such events
+	// (for example, with a metric). It is not called when the name matches a sibling handler
+	// registered on the same topic (normal fan-out filtering).
+	//
+	// This option is not required.
+	OnUnknownCommand func(topic, msgUUID, metadataName string)
+
 	// disableRouterAutoAddHandlers is used to keep backwards compatibility.
 	// it is set when CommandProcessor is created by NewCommandProcessor.
 	// Deprecated: please migrate to NewCommandProcessorWithConfig.
@@ -112,10 +121,20 @@ type CommandProcessorOnHandleParams struct {
 }
 
 // CommandProcessor determines which CommandHandler should handle the command received from the command bus.
+//
+// Handler registration (AddHandlers / AddHandlersToRouter) is not thread-safe:
+// all handlers must be registered before the router is run (before router.Run),
+// concurrent AddHandlers calls are not supported.
 type CommandProcessor struct {
 	router *message.Router
 
 	handlers []CommandHandler
+
+	// topics maps a topic name to the set of command names registered on it.
+	// It is used to distinguish a normal fan-out filtering (the message name matches
+	// a sibling handler on the same topic) from an orphan message (the name matches
+	// no handler registered on that topic).
+	topics map[string]map[string]struct{}
 
 	config CommandProcessorConfig
 }
@@ -133,6 +152,7 @@ func NewCommandProcessorWithConfig(router *message.Router, config CommandProcess
 
 	return &CommandProcessor{
 		router: router,
+		topics: map[string]map[string]struct{}{},
 		config: config,
 	}, nil
 }
@@ -264,7 +284,7 @@ func (p CommandProcessor) addHandlerToRouter(r *message.Router, handler CommandH
 		"topic":                topicName,
 	})
 
-	handlerFunc, err := p.routerHandlerFunc(handler, logger)
+	handlerFunc, err := p.routerHandlerFunc(handler, topicName, logger)
 	if err != nil {
 		return err
 	}
@@ -286,7 +306,34 @@ func (p CommandProcessor) addHandlerToRouter(r *message.Router, handler CommandH
 		handlerFunc,
 	)
 
+	p.addCommandToTopic(topicName, commandName)
+
 	return nil
+}
+
+// addCommandToTopic registers the command name as handled on the given topic.
+// addHandlerToRouter uses a value receiver, but the mutation persists,
+// because the topics map is a reference type initialized in the constructor.
+func (p CommandProcessor) addCommandToTopic(topicName, commandName string) {
+	commandNames, ok := p.topics[topicName]
+	if !ok {
+		commandNames = map[string]struct{}{}
+		p.topics[topicName] = commandNames
+	}
+
+	commandNames[commandName] = struct{}{}
+}
+
+// hasCommandOnTopic returns true if the command name is registered on the given topic.
+func (p CommandProcessor) hasCommandOnTopic(topicName, commandName string) bool {
+	commandNames, ok := p.topics[topicName]
+	if !ok {
+		return false
+	}
+
+	_, ok = commandNames[commandName]
+
+	return ok
 }
 
 // Handlers returns the CommandProcessor's handlers.
@@ -294,7 +341,7 @@ func (p CommandProcessor) Handlers() []CommandHandler {
 	return p.handlers
 }
 
-func (p CommandProcessor) routerHandlerFunc(handler CommandHandler, logger watermill.LoggerAdapter) (message.NoPublishHandlerFunc, error) {
+func (p CommandProcessor) routerHandlerFunc(handler CommandHandler, topicName string, logger watermill.LoggerAdapter) (message.NoPublishHandlerFunc, error) {
 	cmd := handler.NewCommand()
 	cmdName := p.config.Marshaler.Name(cmd)
 
@@ -307,11 +354,27 @@ func (p CommandProcessor) routerHandlerFunc(handler CommandHandler, logger water
 		messageCmdName := p.config.Marshaler.NameFromMessage(msg)
 
 		if messageCmdName != cmdName {
-			logger.Trace("Received different command type than expected, ignoring", watermill.LogFields{
-				"message_uuid":          msg.UUID,
-				"expected_command_type": cmdName,
-				"received_command_type": messageCmdName,
-			})
+			if !p.hasCommandOnTopic(topicName, messageCmdName) {
+				// The message name matches no handler registered on this topic.
+				// Such an orphan message would otherwise be acked silently
+				// (invisible even at the debug log level), so it is logged
+				// at the info level and reported via the hook.
+				logger.Info("Received command that does not match any handler registered on this topic, acknowledging", watermill.LogFields{
+					"topic":         topicName,
+					"handler_name":  handler.HandlerName(),
+					"metadata_name": messageCmdName,
+					"message_uuid":  msg.UUID,
+				})
+				if p.config.OnUnknownCommand != nil {
+					p.config.OnUnknownCommand(topicName, msg.UUID, messageCmdName)
+				}
+			} else {
+				logger.Trace("Received different command type than expected, ignoring", watermill.LogFields{
+					"message_uuid":          msg.UUID,
+					"expected_command_type": cmdName,
+					"received_command_type": messageCmdName,
+				})
+			}
 			return nil
 		}
 

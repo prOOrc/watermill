@@ -9,6 +9,7 @@ import (
 
 	"github.com/pkg/errors"
 
+	"github.com/ThreeDotsLabs/watermill"
 	"github.com/ThreeDotsLabs/watermill/components/cqrs"
 	"github.com/ThreeDotsLabs/watermill/message"
 
@@ -536,4 +537,243 @@ func TestEventProcessor_original_msg_set_to_ctx(t *testing.T) {
 
 	require.NotNil(t, msgFromCtx)
 	assert.Equal(t, msg, msgFromCtx)
+}
+
+func TestEventProcessor_unknown_event_orphan(t *testing.T) {
+	logger := watermill.NewCaptureLogger()
+
+	marshaler := cqrs.JSONMarshaler{}
+
+	msgToSend, err := marshaler.Marshal(&UnknownEvent{})
+	require.NoError(t, err)
+
+	mockSub := &mockSubscriber{
+		MessagesToSend: []*message.Message{
+			msgToSend,
+		},
+	}
+
+	router, err := message.NewRouter(message.RouterConfig{}, logger)
+	require.NoError(t, err)
+
+	handlerCalled := false
+
+	var hookParams []string
+
+	cp, err := cqrs.NewEventProcessorWithConfig(
+		router,
+		cqrs.EventProcessorConfig{
+			GenerateSubscribeTopic: func(params cqrs.EventProcessorGenerateSubscribeTopicParams) (string, error) {
+				return "events", nil
+			},
+			SubscriberConstructor: func(params cqrs.EventProcessorSubscriberConstructorParams) (message.Subscriber, error) {
+				return mockSub, nil
+			},
+			AckOnUnknownEvent: true,
+			Marshaler:         marshaler,
+			Logger:            logger,
+			OnUnknownEvent: func(topic, msgUUID, metadataName string) {
+				hookParams = []string{topic, msgUUID, metadataName}
+			},
+		},
+	)
+	require.NoError(t, err)
+
+	err = cp.AddHandlers(
+		cqrs.NewEventHandler("test", func(ctx context.Context, event *TestEvent) error {
+			handlerCalled = true
+			return nil
+		}),
+	)
+	require.NoError(t, err)
+
+	go func() {
+		err := router.Run(context.Background())
+		assert.NoError(t, err)
+	}()
+
+	<-router.Running()
+
+	select {
+	case <-msgToSend.Acked():
+		// ok
+	case <-msgToSend.Nacked():
+		t.Fatal("nack received, message should be acked")
+	case <-time.After(1 * time.Second):
+		t.Fatal("timeout waiting for ack")
+	}
+
+	assert.False(t, handlerCalled)
+	assert.Equal(t, []string{"events", msgToSend.UUID, "cqrs_test.UnknownEvent"}, hookParams)
+
+	expectedLogMessage := watermill.CapturedMessage{
+		Level: watermill.InfoLogLevel,
+		Fields: map[string]any{
+			"event_handler_name": "test",
+			"event_name":         "cqrs_test.UnknownEvent",
+			"message_uuid":       msgToSend.UUID,
+			"topic":              "events",
+		},
+		Msg: "Received event that does not match any handler registered on this topic, acknowledging",
+	}
+	assert.True(
+		t,
+		logger.Has(expectedLogMessage),
+		"expected log message not found, logs: %#v",
+		logger.Captured(),
+	)
+
+	// The unknown event is no longer logged on the trace level.
+	assert.False(
+		t,
+		capturedHasMessage(logger, watermill.TraceLogLevel, "Received different event type than expected, ignoring"),
+		"unexpected trace log message, logs: %#v",
+		logger.Captured(),
+	)
+}
+
+func TestEventProcessor_unknown_event_orphan_without_hook(t *testing.T) {
+	logger := watermill.NewCaptureLogger()
+
+	marshaler := cqrs.JSONMarshaler{}
+
+	msgToSend, err := marshaler.Marshal(&UnknownEvent{})
+	require.NoError(t, err)
+
+	mockSub := &mockSubscriber{
+		MessagesToSend: []*message.Message{
+			msgToSend,
+		},
+	}
+
+	router, err := message.NewRouter(message.RouterConfig{}, logger)
+	require.NoError(t, err)
+
+	cp, err := cqrs.NewEventProcessorWithConfig(
+		router,
+		cqrs.EventProcessorConfig{
+			GenerateSubscribeTopic: func(params cqrs.EventProcessorGenerateSubscribeTopicParams) (string, error) {
+				return "events", nil
+			},
+			SubscriberConstructor: func(params cqrs.EventProcessorSubscriberConstructorParams) (message.Subscriber, error) {
+				return mockSub, nil
+			},
+			AckOnUnknownEvent: true,
+			Marshaler:         marshaler,
+			Logger:            logger,
+			// OnUnknownEvent is not set: the processor must behave the same,
+			// except that no hook is called.
+		},
+	)
+	require.NoError(t, err)
+
+	err = cp.AddHandlers(
+		cqrs.NewEventHandler("test", func(ctx context.Context, event *TestEvent) error {
+			return nil
+		}),
+	)
+	require.NoError(t, err)
+
+	go func() {
+		err := router.Run(context.Background())
+		assert.NoError(t, err)
+	}()
+
+	<-router.Running()
+
+	select {
+	case <-msgToSend.Acked():
+		// ok
+	case <-msgToSend.Nacked():
+		t.Fatal("nack received, message should be acked")
+	case <-time.After(1 * time.Second):
+		t.Fatal("timeout waiting for ack")
+	}
+
+	expectedLogMessage := watermill.CapturedMessage{
+		Level: watermill.InfoLogLevel,
+		Fields: map[string]any{
+			"event_handler_name": "test",
+			"event_name":         "cqrs_test.UnknownEvent",
+			"message_uuid":       msgToSend.UUID,
+			"topic":              "events",
+		},
+		Msg: "Received event that does not match any handler registered on this topic, acknowledging",
+	}
+	assert.True(
+		t,
+		logger.Has(expectedLogMessage),
+		"expected log message not found, logs: %#v",
+		logger.Captured(),
+	)
+}
+
+func TestEventProcessor_unknown_event_ack_disabled_hook_not_called(t *testing.T) {
+	logger := watermill.NewCaptureLogger()
+
+	marshaler := cqrs.JSONMarshaler{}
+
+	msgToSend, err := marshaler.Marshal(&UnknownEvent{})
+	require.NoError(t, err)
+
+	mockSub := &mockSubscriber{
+		MessagesToSend: []*message.Message{
+			msgToSend,
+		},
+	}
+
+	router, err := message.NewRouter(message.RouterConfig{}, logger)
+	require.NoError(t, err)
+
+	hookCalled := false
+
+	cp, err := cqrs.NewEventProcessorWithConfig(
+		router,
+		cqrs.EventProcessorConfig{
+			GenerateSubscribeTopic: func(params cqrs.EventProcessorGenerateSubscribeTopicParams) (string, error) {
+				return "events", nil
+			},
+			SubscriberConstructor: func(params cqrs.EventProcessorSubscriberConstructorParams) (message.Subscriber, error) {
+				return mockSub, nil
+			},
+			AckOnUnknownEvent: false,
+			Marshaler:         marshaler,
+			Logger:            logger,
+			OnUnknownEvent: func(topic, msgUUID, metadataName string) {
+				hookCalled = true
+			},
+		},
+	)
+	require.NoError(t, err)
+
+	err = cp.AddHandlers(
+		cqrs.NewEventHandler("test", func(ctx context.Context, event *TestEvent) error {
+			return nil
+		}),
+	)
+	require.NoError(t, err)
+
+	go func() {
+		err := router.Run(context.Background())
+		assert.NoError(t, err)
+	}()
+
+	<-router.Running()
+
+	select {
+	case <-msgToSend.Nacked():
+		// ok
+	case <-msgToSend.Acked():
+		t.Fatal("ack received, message should be nacked")
+	case <-time.After(1 * time.Second):
+		t.Fatal("timeout waiting for nack")
+	}
+
+	assert.False(t, hookCalled)
+	assert.False(
+		t,
+		capturedHasMessage(logger, watermill.InfoLogLevel, "Received event that does not match any handler registered on this topic, acknowledging"),
+		"unexpected orphan log message, logs: %#v",
+		logger.Captured(),
+	)
 }
